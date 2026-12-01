@@ -438,7 +438,7 @@ html{scroll-behavior:smooth;scroll-padding-top:60px}
 <!-- ====== Section: Today's Real-time ====== -->
 <div class="section" id="sec-today">
   <div class="section-title"><span class="num">T</span> 今日实时行情</div>
-  <div class="section-desc">上海金 Au99.99 实时行情，数据来源东方财富，每 60 秒自动刷新；仅显示已发生的真实交易数据。</div>
+  <div class="section-desc">上海金 Au99.99 实时行情，数据来源东方财富，每 60 秒自动刷新；接口不可用时自动回退到页面注入的当日真实分时快照（仅显示已发生的真实交易数据）。</div>
   <div class="card">
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:16px">
       <span id="todayLiveBadge" style="font-size:12px;color:#4cd964;font-weight:600">&#9679; 实时行情 · 每 60 秒刷新</span>
@@ -447,7 +447,7 @@ html{scroll-behavior:smooth;scroll-padding-top:60px}
     <div class="kpi-grid" id="todaySummary" style="grid-template-columns:repeat(auto-fill,minmax(160px,1fr))"></div>
   </div>
   <div class="card mt-16">
-    <div style="font-size:15px;font-weight:700;color:#f6d365;margin-bottom:12px">今日分时走势 <span style="color:#ff9a76">· 上海金 Au99.99（元/克）</span></div>
+    <div style="font-size:15px;font-weight:700;color:#f6d365;margin-bottom:12px">今日分时走势 <span id="todayChartTitle" style="color:#ff9a76">· 上海金 Au99.99（元/克）</span></div>
     <div class="chart-wrap tall"><canvas id="todayChart"></canvas></div>
   </div>
 </div>
@@ -1178,7 +1178,7 @@ safeRun('3年波动', function build3y(){
     return sortBars(bars);
   }
 
-  function renderSummary(bars){
+  function renderSummary(bars, prevClose){
     // 开盘价：取日盘首条（09:00~15:30），跳过夜盘
     var dayOpenBar = null;
     for(var i = 0; i < bars.length; i++){
@@ -1193,7 +1193,7 @@ safeRun('3年波动', function build3y(){
       if(b.low < lo) lo = b.low;
       totalVol += b.vol;
     });
-    var prevClose = 995.05; // 前日收盘价
+    if(!prevClose || !isFinite(prevClose)) prevClose = bars[0].price; // 缺前收时回退到首条
     var chg = close - prevClose;
     var chgPct = (chg / prevClose * 100);
     var cls = chg >= 0 ? 'up' : 'down';
@@ -1280,19 +1280,89 @@ safeRun('3年波动', function build3y(){
     });
   }
 
+  // 东财接口不可用时，回退到页面已注入的真实分时快照（GOLD.intraday）
+  function hasDaySession(day){
+    if(!day || !day.bars) return false;
+    for(var i = 0; i < day.bars.length; i++){
+      var t = day.bars[i][0];
+      if(t >= '09:00' && t <= '15:30') return true;
+    }
+    return false;
+  }
+
+  function getEmbeddedDay(){
+    var IN = (typeof GOLD !== 'undefined' && GOLD.intraday) ? GOLD.intraday : null;
+    if(!IN || !IN.days || !IN.days.length) return null;
+    var todayStr = getTodayDateStr();
+    for(var i = IN.days.length - 1; i >= 0; i--){
+      if(IN.days[i].date === todayStr && hasDaySession(IN.days[i])) return IN.days[i];
+    }
+    // 今天还没有日盘快照（如早间更新）：退到最近一个含日盘的交易日
+    for(var j = IN.days.length - 1; j >= 0; j--){
+      if(hasDaySession(IN.days[j])) return IN.days[j];
+    }
+    return IN.days[IN.days.length - 1];
+  }
+
+  function staticBars(day){
+    // 快照本身就是“已发生”的数据，不再按时间过滤，直接映射
+    var bars = day.bars.map(function(b){
+      return { time: b[0], price: b[2], high: b[3], low: b[4], vol: b[5], avg: b.length > 6 ? b[6] : null };
+    });
+    return sortBars(bars);
+  }
+
+  function setBadge(live, dateLabel){
+    var b = document.getElementById('todayLiveBadge');
+    if(!b) return;
+    if(live){
+      b.textContent = '● 实时行情 · 每 60 秒刷新';
+      b.style.color = '#4cd964';
+    } else {
+      b.textContent = '● 历史行情（已收盘）' + (dateLabel ? ' · ' + dateLabel : '');
+      b.style.color = '#9aa0b4';
+    }
+  }
+
+  function setChartTitle(dateLabel){
+    var el = document.getElementById('todayChartTitle');
+    if(el) el.textContent = '· 上海金 Au99.99（元/克）' + (dateLabel ? ' · ' + dateLabel : '');
+  }
+
+  function renderStaticFallback(){
+    var day = getEmbeddedDay();
+    if(!day) return false;
+    var bars = staticBars(day);
+    if(!bars.length) return false;
+    renderSummary(bars, day.prevClose || null);
+    renderChart(bars);
+    var isToday = day.date === getTodayDateStr();
+    setBadge(false, day.date);
+    setChartTitle(day.date);
+    var t = document.getElementById('todayUpdateTime');
+    if(t) t.textContent = isToday
+      ? '数据截至 ' + day.date + '（页面注入快照）'
+      : '今日日盘数据暂不可用，显示最近完整交易日 ' + day.date + ' 的分时快照';
+    return true;
+  }
+
   function update(){
     fetchTrends(function(err, data){
-      if(err) return;
+      if(err){ renderStaticFallback(); return; }
       var bars = parseTrends(data);
-      if(!bars || !bars.length) return;
-      renderSummary(bars);
+      if(!bars || !bars.length){ renderStaticFallback(); return; }
+      var day = getEmbeddedDay();
+      renderSummary(bars, day && day.prevClose ? day.prevClose : null);
       renderChart(bars);
+      setBadge(true);
+      setChartTitle(null);
       var now = new Date();
       var timeStr = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ':' + String(now.getSeconds()).padStart(2, '0');
       $('#todayUpdateTime').textContent = '更新于 ' + timeStr;
     });
   }
 
+  renderStaticFallback();
   update();
   setInterval(update, REFRESH_MS);
 })();
