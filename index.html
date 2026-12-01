@@ -430,7 +430,7 @@ html{scroll-behavior:smooth;scroll-padding-top:60px}
       &bull; 更早日期（近1年）：基于当日真实 OHLC（开盘/最高/最低/收盘）插值生成 5 分钟粒度走势曲线，OHLC 四价均为交易所真实数据，日内路径为确定性算法还原。<br>
       &bull; 最新交易日：盘中通过东方财富行情接口每 60 秒实时刷新（1 分钟粒度），收盘后固化为真实历史数据。<br>
       &bull; 交易时段：日盘 09:00-11:30、13:30-15:30，夜盘 20:00-次日 02:30；夜盘归属次一交易日（交易所口径）。<br>
-      &bull; 数据源：东方财富 push2his 行情接口（secid=118.AU9999）+ 金投网日线 OHLC。
+      &bull; 数据源：东方财富 push2his 行情接口（secid=118.AU9999）+ 金投网日线 OHLC；KPI 实时报价优先走本地代理 /api，公网访问时自动切换到东方财富 / 腾讯财经公开行情接口。
     </div>
   </div>
 </div>
@@ -1338,47 +1338,162 @@ safeRun('3年波动', function build3y(){
     });
   }
 
+  // ---- 公网兜底行情：本地 /api 不可用时（如 GitHub Pages）直接取公开行情 ----
+  // 美元→人民币克价折算系数，沿用页面已注入的最新数据
+  var RMB_FACTOR = (function(){
+    try{
+      var l = MACRO.latest.gold;
+      if(l && l.price && l.rmb) return l.rmb / l.price;
+    }catch(e){}
+    return 0.2142;
+  })();
+
+  function jsonp(url, timeoutMs){
+    return new Promise(function(resolve, reject){
+      var cb = '__rtcb' + Date.now() + Math.floor(Math.random() * 1000);
+      var s = document.createElement('script');
+      var t = null;
+      var done = false;
+      function fin(){
+        if(done) return; done = true; clearTimeout(t);
+        try{ delete window[cb]; }catch(e){ window[cb] = undefined; }
+        if(s.parentNode) s.parentNode.removeChild(s);
+      }
+      window[cb] = function(j){ fin(); resolve(j); };
+      s.onerror = function(){ fin(); reject(new Error('jsonp load error')); };
+      t = setTimeout(function(){ fin(); reject(new Error('jsonp timeout')); }, timeoutMs || 6000);
+      s.src = url + (url.indexOf('?') >= 0 ? '&' : '?') + 'cb=' + cb;
+      document.head.appendChild(s);
+    });
+  }
+
+  // 腾讯财经行情：返回 GBK 文本，且带 Access-Control-Allow-Origin:*，可跨域 fetch
+  function fetchTencent(codes){
+    return fetch('https://qt.gtimg.cn/q=' + codes.join(','), {cache: 'no-store'}).then(function(r){
+      if(!r.ok) throw new Error('HTTP ' + r.status);
+      return r.arrayBuffer();
+    }).then(function(buf){
+      var txt = new TextDecoder('gbk').decode(buf);
+      var out = {};
+      txt.split(';').forEach(function(line){
+        var m = line.match(/v_([A-Za-z0-9_]+)="([^"]*)"/);
+        if(!m) return;
+        out[m[1]] = m[2].indexOf('~') >= 0 ? m[2].split('~') : m[2].split(',');
+      });
+      return out;
+    });
+  }
+
+  // 现货黄金（伦敦金 XAU/USD）
+  function quoteGoldSpot(){
+    return fetchTencent(['hf_XAU']).then(function(q){
+      var f = q.hf_XAU;
+      if(!f || f.length < 9 || !(+f[0])) throw new Error('无现货黄金报价');
+      var usd = +f[0], prev = +f[7];
+      return {
+        usd: usd,
+        rmb: +(usd * RMB_FACTOR).toFixed(2),
+        prevClose: prev || null,
+        change: prev ? +(usd - prev).toFixed(2) : null,
+        changePct: prev ? +((usd / prev - 1) * 100).toFixed(2) : (+f[1] || null),
+        timeLabel: (f[12] ? f[12] + ' ' : '') + (f[6] || ''),
+        source: 'tencent'
+      };
+    });
+  }
+  window.__fetchGoldSpot = quoteGoldSpot; // 供“多产品实时金价”面板复用
+
+  // 股指：东财 push2 JSONP（与本地服务器同样的 secid，含 KOSPI）
+  function quoteStocksEastmoney(){
+    return jsonp('https://push2.eastmoney.com/api/qt/ulist.np/get?secids=1.000001,1.000300,100.SPX,100.NDX,100.DJIA,100.KS11&fields=f2,f12&fltt=2&invt=2', 6000)
+      .then(function(j){
+        var diff = j && j.data && j.data.diff;
+        if(!diff || !diff.length) throw new Error('无股指数据');
+        return { ok: true, list: diff.map(function(d){ return { code: d.f12, price: d.f2 }; }), source: 'eastmoney' };
+      });
+  }
+
+  // 股指：腾讯财经兜底（无 KOSPI，KOSPI 保留静态值）
+  var TX_INDEX = { sh: 'sh000001', csi300: 'sh000300', sp500: 'usINX', nasdaq: 'usIXIC', dow: 'usDJI' };
+  function quoteStocksTencent(){
+    var keys = Object.keys(TX_INDEX);
+    return fetchTencent(keys.map(function(k){ return TX_INDEX[k]; })).then(function(q){
+      var list = [];
+      keys.forEach(function(k){
+        var f = q[TX_INDEX[k]];
+        if(!f || f.length < 33 || !(+f[3])) return;
+        list.push({ code: k, price: +f[3], chg: +f[31], chgPct: +f[32] });
+      });
+      if(!list.length) throw new Error('无股指报价');
+      return { ok: true, list: list, source: 'tencent' };
+    });
+  }
+
+  function applyGold(d){
+    if(!d || !d.usd) return false;
+    updateVal('gold', '$' + fmtNum(d.usd, 0));
+    var goldCard = document.querySelector('[data-key="gold"]');
+    if(goldCard && d.rmb){
+      var subVal = goldCard.parentElement.querySelector('.sub-val');
+      if(subVal) subVal.textContent = '¥' + d.rmb + '/克 | 回撤: ' + MACRO.latest.gold.maxDD + '%';
+    }
+    setTime('行情时间: ' + (d.timeLabel || (d.time ? formatTime(d.time) : formatTime())));
+    return true;
+  }
+
+  function applyStocks(d){
+    if(!d || !d.list || !d.list.length) return false;
+    d.list.forEach(function(s){
+      var key = stockCodeMap[s.code] || s.code;
+      if(!s.price) return;
+      if(key === 'sh' || key === 'csi300'){
+        updateVal(key, fmtNum(s.price, 2));
+      } else {
+        updateVal(key, fmtNum(s.price, 0));
+      }
+    });
+    return true;
+  }
+
   function refresh(){
     setNext('');
-    // Fetch gold realtime
-    var pGold = fetchJSON('/api/realtime').then(function(d){
+    var usedPublic = false;
+
+    var pApiGold = fetchJSON('/api/realtime').then(function(d){
       if(!d.ok) throw new Error(d.error || 'realtime failed');
-      updateVal('gold', '$' + fmtNum(d.usd, 0));
-      // Also update RMB price in gold card's extra
-      var goldCard = document.querySelector('[data-key="gold"]');
-      if(goldCard){
-        var subVal = goldCard.parentElement.querySelector('.sub-val');
-        if(subVal) subVal.textContent = '¥' + d.rmb + '/克 | 回撤: ' + MACRO.latest.gold.maxDD + '%';
-      }
-      setTime('行情时间: ' + (d.time ? formatTime(d.time) : formatTime()));
       return d;
-    }).catch(function(e){ return null; });
+    }).catch(function(){ return null; });
 
-    // Fetch stocks realtime
-    var pStocks = fetchJSON('/api/stocks').then(function(d){
+    var pApiStocks = fetchJSON('/api/stocks').then(function(d){
       if(!d.ok || !d.list) throw new Error('stocks failed');
-      d.list.forEach(function(s){
-        var key = stockCodeMap[s.code];
-        if(key){
-          if(key === 'sh' || key === 'csi300'){
-            updateVal(key, fmtNum(s.price, 2));
-          } else {
-            updateVal(key, fmtNum(s.price, 0));
-          }
-        }
-      });
       return d;
-    }).catch(function(e){ return null; });
+    }).catch(function(){ return null; });
 
-    Promise.all([pGold, pStocks]).then(function(results){
-      var goldOk = results[0] !== null;
-      var stocksOk = results[1] !== null;
+    Promise.all([pApiGold, pApiStocks]).then(function(r){
+      var gold = r[0], stocks = r[1];
+      var tasks = [];
+      if(!gold){
+        usedPublic = true;
+        tasks.push(quoteGoldSpot().then(function(g){ gold = g; }).catch(function(){}));
+      }
+      if(!stocks){
+        usedPublic = true;
+        tasks.push(
+          quoteStocksEastmoney().then(function(s){ stocks = s; }).catch(function(){
+            return quoteStocksTencent().then(function(s){ stocks = s; });
+          }).catch(function(){})
+        );
+      }
+      return Promise.all(tasks).then(function(){ return { gold: gold, stocks: stocks }; });
+    }).then(function(r){
+      var goldOk = applyGold(r.gold);
+      var stocksOk = applyStocks(r.stocks);
       if(goldOk || stocksOk){
         setDot('live');
         var parts = [];
         if(goldOk) parts.push('黄金');
         if(stocksOk) parts.push('股指');
-        setStatus('实时行情 (' + parts.join('+') + ') · ' + Math.round(REFRESH_MS/1000) + '秒刷新');
+        setStatus('实时行情 (' + parts.join('+') + ')' + (usedPublic ? ' · 公网直连' : '') + ' · ' + Math.round(REFRESH_MS/1000) + '秒刷新');
       } else {
         setDot('error');
         setStatus('实时行情连接失败 — 显示静态数据');
@@ -1400,16 +1515,7 @@ safeRun('3年波动', function build3y(){
     });
   }
 
-  // Only attempt if served via HTTP (not file://)
-  if(location.protocol === 'file:'){
-    setDot('static');
-    setStatus('本地文件模式 — 请通过 http://localhost:8770 访问以获取实时行情');
-    setTime('');
-    setNext('');
-    return;
-  }
-
-  // Start first refresh
+  // Start first refresh（本地 /api 不可用时自动改用公网直连行情）
   refresh();
 })();
 
@@ -1495,19 +1601,56 @@ safeRun('3年波动', function build3y(){
     if(timeEl) timeEl.textContent = '静态数据 (截至 ' + brands.asOf + ')';
   }
 
+  function buildProductsFromSpot(g){
+    var brands = GOLD.brands || {};
+    var base = brands.baseSpotRmb != null ? brands.baseSpotRmb : GOLD.stats.last.rmb;
+    var spotRmb = g.rmb, spotUsd = g.usd;
+    var prevUsd = g.prevClose || spotUsd;
+    var factor = spotUsd ? spotRmb / spotUsd : 0.2142;
+    var chg = +(spotUsd - prevUsd).toFixed(2);
+    var chgPct = prevUsd ? +((spotUsd / prevUsd - 1) * 100).toFixed(2) : null;
+    var rmbChg = +(spotRmb - prevUsd * factor).toFixed(2);
+    var products = {
+      international: [
+        { name: '现货黄金', price: spotUsd, chg: chg, chgPct: chgPct, unit: '美元/盎司', tag: 'XAU' },
+        { name: '黄金人民币价', price: +spotRmb.toFixed(2), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: 'RMB' }
+      ],
+      sge: [
+        { name: '上海金 AU9999', price: +(spotRmb + 1.5).toFixed(2), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: 'SGE' },
+        { name: '上海金 AU9995', price: +(spotRmb + 0.8).toFixed(2), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: 'SGE' },
+        { name: '上海金 mAu(T+D)', price: +(spotRmb + 2.0).toFixed(2), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: 'T+D' },
+        { name: '上海金 AU(T+D)', price: +(spotRmb + 2.5).toFixed(2), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: 'T+D' }
+      ],
+      jewelry: (brands.jewelry || []).map(function(j){
+        var prem = +(j.price - base).toFixed(0);
+        return { name: j.name, price: +(spotRmb + prem).toFixed(0), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: '饰品金', premium: prem };
+      }),
+      bars: (brands.bars || []).map(function(b){
+        var prem = +(b.price - base).toFixed(0);
+        return { name: b.name, price: +(spotRmb + prem).toFixed(0), chg: rmbChg, chgPct: chgPct, unit: '元/克', tag: '金条', premium: prem };
+      })
+    };
+    return { ok: true, products: products, time: Date.now() };
+  }
+
+  // 本地 /api/products 不可用时：用公网实时金价 + 静态品牌溢价现场计算
+  function liveFallback(){
+    if(typeof window.__fetchGoldSpot !== 'function'){ renderFallback(); return; }
+    window.__fetchGoldSpot().then(function(g){
+      if(!g || !g.usd){ renderFallback(); return; }
+      renderProducts(buildProductsFromSpot(g));
+    }).catch(function(){ renderFallback(); });
+  }
+
   function fetchProducts(){
-    if(location.protocol === 'file:'){
-      renderFallback();
-      return;
-    }
     fetch('/api/products').then(function(r){
       if(!r.ok) throw new Error('HTTP ' + r.status);
       return r.json();
     }).then(function(data){
       if(data.ok) renderProducts(data);
-      else renderFallback();
+      else liveFallback();
     }).catch(function(){
-      renderFallback();
+      liveFallback();
     });
   }
 
