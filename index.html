@@ -390,7 +390,7 @@ html{scroll-behavior:smooth;scroll-padding-top:60px}
 
   <!-- Intraday chart -->
   <div class="card mt-16">
-    <div style="font-size:15px;font-weight:700;color:#f6d365;margin-bottom:12px">分时走势图 <span style="color:#ff9a76">· 上海金 Au99.99（元/克）</span> <span id="intradayChartDate" style="font-size:13px;color:#9aa0b4;font-weight:400"></span></div>
+    <div style="font-size:15px;font-weight:700;color:#f6d365;margin-bottom:12px">分时走势图 <span id="intradayChartTitleSrc" style="color:#ff9a76">· 上海金 Au99.99（元/克）</span> <span id="intradayChartDate" style="font-size:13px;color:#9aa0b4;font-weight:400"></span></div>
     <div class="chart-wrap tall"><canvas id="intradayChart"></canvas></div>
   </div>
 
@@ -1456,18 +1456,24 @@ safeRun('3年波动', function build3y(){
     // 时间节点统一按北京时间（UTC+8），不受浏览器所在时区影响
     var bj = new Date(new Date().getTime() + 8 * 3600000);
     var timeStr = String(bj.getUTCHours()).padStart(2, '0') + ':' + String(bj.getUTCMinutes()).padStart(2, '0') + ':' + String(bj.getUTCSeconds()).padStart(2, '0');
-    $('#todayUpdateTime').textContent = '更新于 ' + timeStr + (src === 'au0' ? '（新浪沪金期货主力 AU0 分钟行情）' : '（东方财富上海金分时）');
+    $('#todayUpdateTime').textContent = '更新于 ' + timeStr + (src === 'au0' ? '（新浪沪金期货主力 AU0 分钟行情，源端约延迟数分钟）' : '（东方财富上海金分时）');
   }
 
+  // 东财与新浪 AU0 并行竞速：东财成功则优先展示（上海金现货），否则立即用 AU0，避免首屏等超时
   function update(){
+    var emShown = false, au0Shown = false, failed = false;
+    function fail(){
+      if(!emShown && !au0Shown && !failed){ failed = true; renderStaticFallback(); }
+    }
     fetchTrends(function(err, data){
       var bars = err ? null : parseTrends(data);
-      if(bars && bars.length){ showLive(bars, 'em'); return; }
-      fetchAu0(function(err2, rows){
-        var b2 = err2 ? null : parseAu0(rows);
-        if(b2 && b2.length){ showLive(b2, 'au0'); return; }
-        renderStaticFallback();
-      });
+      if(bars && bars.length){ emShown = true; showLive(bars, 'em'); }
+      else fail();
+    });
+    fetchAu0(function(err2, rows){
+      var b2 = err2 ? null : parseAu0(rows);
+      if(b2 && b2.length){ if(!emShown){ au0Shown = true; showLive(b2, 'au0'); } }
+      else fail();
     });
   }
 
@@ -2574,7 +2580,9 @@ safeRun('分时数据', function buildIntraday(){
   }
 
   // Render chart (真实分时：价格线 + 均价线 + 前收虚线 + 成交量)
-  function renderChart(bars, dateLabel, isLive, granularity){
+  function renderChart(bars, dateLabel, isLive, granularity, src){
+    var titleEl = document.getElementById('intradayChartTitleSrc');
+    if(titleEl) titleEl.textContent = src === 'au0' ? '· 沪金期货主力 AU0（元/克）' : '· 上海金 Au99.99（元/克）';
     if(!bars || !bars.length){
       $('#intradayChartDate').textContent = dateLabel + (isLive ? ' · 实时' : '') + ' · 暂无数据';
       if(intradayChart){ intradayChart.data.labels = []; intradayChart.data.datasets.forEach(function(d){ d.data = []; }); intradayChart.update(); }
@@ -2761,10 +2769,10 @@ safeRun('分时数据', function buildIntraday(){
     badge.textContent = staticBadgeText(days[currentDayIdx], currentBars);
     badge.style.display = 'inline';
   }
-  function applyBars(bars, dateLabel, isLive, granularity){
+  function applyBars(bars, dateLabel, isLive, granularity, src){
     currentBars = bars;
     renderSummary(daySummary(bars));
-    renderChart(bars, dateLabel, isLive, granularity);
+    renderChart(bars, dateLabel, isLive, granularity, src);
     renderTable(bars);
   }
   // 实时流只有当日凌晨+日盘，前一晚 20:00–23:59 的夜盘从快照补入，保证与静态口径一致
@@ -2800,31 +2808,34 @@ safeRun('分时数据', function buildIntraday(){
   }
 
   function applyLive(bars, day, src){
-    applyBars(mergeLiveBars(day, bars), day.date, true, '1分钟');
+    applyBars(mergeLiveBars(day, bars), day.date, true, '1分钟', src);
     $('#intradayLiveBadge').style.display = 'inline';
     $('#intradayStaticBadge').style.display = 'none';
     var badge = $('#intradayLiveBadge');
     if(badge.firstChild) badge.firstChild.nodeValue = src === 'au0'
       ? '● 实时行情 · 沪金期货主力 AU0 · 每60秒刷新 '
       : '● 实时行情 · 每60秒刷新 ';
-    $('#intradayLiveTime').textContent = '更新于 ' + beijingClock() + (src === 'au0' ? '（新浪沪金主力分钟行情）' : '');
+    $('#intradayLiveTime').textContent = '更新于 ' + beijingClock() + (src === 'au0' ? '（新浪沪金主力分钟行情，源端约延迟数分钟）' : '');
   }
 
-  // 先试东财上海金分时；被网络屏蔽时改用新浪沪金期货主力 AU0（真实成交）
+  // 东财与新浪 AU0 并行竞速：东财（上海金）成功则以其为准，东财不可达立即用 AU0，避免等超时
   function refreshLive(day, onFail){
+    var emShown = false, au0Shown = false, failed = false;
+    function fail(){
+      if(!emShown && !au0Shown && !failed){ failed = true; if(onFail) onFail(); }
+    }
     fetchLiveTrends(function(err, j){
       var bars = err ? null : parseTrends(j);
       // 校验：实时流必须属于当前所选交易日（末点日期一致），否则视为非当日数据
       if(bars && bars.length && bars[bars.length - 1].dt.slice(0, 10) === day.date){
-        applyLive(bars, day, 'em'); return;
-      }
-      fetchAu0(function(err2, rows){
-        var b2 = err2 ? null : parseAu0(rows);
-        if(b2 && b2.length && day.date === b2[b2.length - 1].dt.slice(0, 10)){
-          applyLive(b2, day, 'au0'); return;
-        }
-        if(onFail) onFail();
-      });
+        emShown = true; applyLive(bars, day, 'em');
+      } else fail();
+    });
+    fetchAu0(function(err2, rows){
+      var b2 = err2 ? null : parseAu0(rows);
+      if(b2 && b2.length && day.date === b2[b2.length - 1].dt.slice(0, 10)){
+        if(!emShown){ au0Shown = true; applyLive(b2, day, 'au0'); }
+      } else fail();
     });
   }
 
